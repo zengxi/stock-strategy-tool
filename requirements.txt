@@ -1,0 +1,8 @@
+pandas
+requests
+streamlit
+pyyaml
+pydantic
+plotly
+loguru
+numpy<2.0.0
