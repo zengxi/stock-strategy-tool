@@ -20,15 +20,15 @@ class MultiIndicatorStrategy(BaseStrategy):
        - 零轴金叉加均线站稳：MACD 在零轴附近 (-0.05 到 0.1), 且股价站稳 MA5, MA10, MA20
        - 空中金叉配一阳穿多线：MACD 在零轴上方 (>0.1), 搭配一根大阳线 (>=3%) 同时突破 MA5, MA10, MA20
     """
-    def __init__(self, data_fetcher):
-        super().__init__("多指标共振策略", data_fetcher)
+    def __init__(self, data_fetcher, timeframe="daily"):
+        super().__init__("多指标共振策略", data_fetcher, timeframe)
 
     def screen(self, stock_list: List[StockInfo]) -> List[StrategyResult]:
         results = []
         from loguru import logger
         import time
         
-        logger.info(f"Executing {self.name} strategy (Polars Rust Engine)...")
+        logger.info(f"Executing {self.name} strategy (Polars Rust Engine) on {self.timeframe}...")
         start_exec_time = time.time()
         
         # --- 1. 数据准备：将缓存数据转换为 Polars DataFrame ---
@@ -46,7 +46,10 @@ class MultiIndicatorStrategy(BaseStrategy):
         if not all_dfs: return []
             
         # 合并所有股票数据 (Polars 极速合并)
-        df = pl.concat(all_dfs).sort(["symbol", "date"])
+        df_daily = pl.concat(all_dfs).sort(["symbol", "date"])
+        
+        # --- Resample if needed ---
+        df = self.resample_data(df_daily)
         
         # --- 2. 核心计算：使用 Polars 表达式并行处理 ---
         # 定义 MACD 表达式
@@ -148,17 +151,47 @@ class MainForceCycleStrategy(BaseStrategy):
     2. 洗盘阶段：近期（10天内）有过一次缩量回调，跌破 MA20 但未创 60 天新低
     3. 突破买点：今日放量突破建仓期箱体上沿，或者一阳穿三线（MA5, MA10, MA20）
     """
-    def __init__(self, data_fetcher):
-        super().__init__("主力运作全景图", data_fetcher)
+    def __init__(self, data_fetcher, timeframe="daily"):
+        super().__init__("主力运作全景图", data_fetcher, timeframe)
 
     def screen(self, stock_list: List[StockInfo]) -> List[StrategyResult]:
         results = []
         from loguru import logger
         import time
         
-        logger.info(f"Executing {self.name} strategy (Polars Rust Engine)...")
+        logger.info(f"Executing {self.name} strategy (Polars Rust Engine) on {self.timeframe}...")
         start_exec_time = time.time()
         
+        # --- Determine parameters based on timeframe ---
+        if self.timeframe in ['weekly', 'week', '1w']:
+            # Weekly: Scale down by ~5
+            w_build = 12   # ~60 days
+            w_shake = 3    # ~15 days
+            w_ma_short = 2 # ~10 days
+            w_ma_long = 4  # ~20 days
+            
+            # Heuristic lookback indices
+            idx_build_start = 16 # ~80 days ago
+            idx_build_end = 4    # ~20 days ago
+        elif self.timeframe in ['monthly', 'month', '1mo']:
+            # Monthly: Scale down by ~20
+            w_build = 4    # ~80 days
+            w_shake = 2    # ~40 days
+            w_ma_short = 2
+            w_ma_long = 3
+            
+            idx_build_start = 6
+            idx_build_end = 2
+        else:
+            # Daily (Default)
+            w_build = 60
+            w_shake = 10
+            w_ma_short = 10
+            w_ma_long = 20
+            
+            idx_build_start = 70
+            idx_build_end = 15
+
         # --- 1. 数据准备 ---
         symbol_map = {s.symbol: s.name for s in stock_list}
         all_dfs = []
@@ -172,7 +205,10 @@ class MainForceCycleStrategy(BaseStrategy):
         
         if not all_dfs: return []
             
-        df = pl.concat(all_dfs).sort(["symbol", "date"])
+        df_daily = pl.concat(all_dfs).sort(["symbol", "date"])
+        
+        # --- Resample if needed ---
+        df = self.resample_data(df_daily)
         
         # --- 2. 向量化计算指标 ---
         df = df.lazy().group_by("symbol").agg([
@@ -181,25 +217,30 @@ class MainForceCycleStrategy(BaseStrategy):
             # 均线
             pl.col("close").rolling_mean(window_size=5).alias("ma5"),
             pl.col("close").rolling_mean(window_size=10).alias("ma10"),
-            pl.col("close").rolling_mean(window_size=20).alias("ma20"),
-            # 60日箱体
-            pl.col("high").rolling_max(window_size=60).alias("high_60"),
-            pl.col("low").rolling_min(window_size=60).alias("low_60"),
+            pl.col("close").rolling_mean(window_size=20).alias("ma20"), # Keep standard MA labels but logic uses w_ma_long if needed
+            # 箱体 (Dynamic window)
+            pl.col("high").rolling_max(window_size=w_build).alias("high_box"),
+            pl.col("low").rolling_min(window_size=w_build).alias("low_box"),
             # 成交量均线
-            pl.col("volume").rolling_mean(window_size=20).alias("v_ma20"),
+            pl.col("volume").rolling_mean(window_size=w_ma_long).alias("v_ma_long"),
         ]).with_columns([
             # 计算波动率
-            ((pl.col("high_60") - pl.col("low_60")) / pl.col("low_60")).alias("range_60"),
-            # 判定洗盘 (当前是否在 MA20 下方)
-            (pl.col("close") < pl.col("ma20")).alias("below_ma20")
+            ((pl.col("high_box") - pl.col("low_box")) / pl.col("low_box")).alias("range_box"),
+            # 判定洗盘 (当前是否在 MA20 下方 - keep MA20 as reference for consistency or scale it?)
+            # Usually 'Main Force' uses MA20/MA30 as the lifeline. 
+            # On Weekly, MA20 is 100 days (very long). MA5 weekly is 25 days (approx MA20-30 daily).
+            # Let's use MA5 weekly as the 'lifeline' proxy for Weekly mode?
+            # Or just stick to MA20 but accept it's a stronger trend.
+            # Let's stick to MA20 for now as 'lifeline' is usually consistent across TFs.
+            (pl.col("close") < pl.col("ma20")).alias("below_lifeline")
         ]).with_columns([
-            # A. 建仓判定：5天前的 60日波动率 < 25%
-            pl.col("range_60").shift(5).over("symbol").alias("building_ref"),
-            # B. 洗盘判定：最近 10 天内有过跌破 MA20 的记录
-            pl.col("below_ma20").rolling_max(window_size=10).over("symbol").alias("was_shaking"),
-            # C. 突破判定 (提前计算以便在 tail(1) 后使用)
-            ((pl.col("close") > pl.col("high_60").shift(1).over("symbol")) & \
-             (pl.col("volume") > pl.col("v_ma20") * 1.5)).alias("break_box"),
+            # A. 建仓判定：
+            pl.col("range_box").shift(5).over("symbol").alias("building_ref"),
+            # B. 洗盘判定：最近 N 天内有过跌破生命线的记录
+            pl.col("below_lifeline").rolling_max(window_size=w_shake).over("symbol").alias("was_shaking"),
+            # C. 突破判定 
+            ((pl.col("close") > pl.col("high_box").shift(1).over("symbol")) & \
+             (pl.col("volume") > pl.col("v_ma_long") * 1.5)).alias("break_box"),
             ((pl.col("open") < pl.min_horizontal("ma5", "ma10", "ma20")) & \
              (pl.col("close") > pl.max_horizontal("ma5", "ma10", "ma20")) & \
              (pl.col("close") > pl.col("open") * 1.03)).alias("pierce")
@@ -219,35 +260,79 @@ class MainForceCycleStrategy(BaseStrategy):
             
             # 标记点计算 (更加精准地识别阶段)
             hist_df = df.filter(pl.col("symbol") == symbol).sort("date")
-            if len(hist_df) < 65: continue
+            # Ensure we have enough data based on our lookback
+            if len(hist_df) < idx_build_start + 5: continue
             
-            # 1. 寻找建仓结束点：从最后向前数，波动率首次 > 25% 的位置
-            # 为了简化，我们假设建仓期在 60 天前到 10 天前之间
-            b_start_dt = hist_df["date"][max(0, len(hist_df) - 70)]
-            b_end_dt = hist_df["date"][max(0, len(hist_df) - 15)]
+            # 1. 寻找建仓结束点
+            # Use dynamic indices
+            b_start_idx = max(0, len(hist_df) - idx_build_start)
+            b_end_idx = max(0, len(hist_df) - idx_build_end)
             
-            # 2. 寻找洗盘起始点：在建仓结束后，首次收盘价 < MA20 的位置
-            shaking_df = hist_df.filter((pl.col("date") > b_end_dt) & (pl.col("below_ma20")))
+            b_start_dt = hist_df["date"][b_start_idx]
+            b_end_dt = hist_df["date"][b_end_idx]
+            
+            # 2. 寻找洗盘起始点
+            # 严格分段逻辑：
+            # Accumulation: ... -> b_end_idx
+            # Shakeout: b_end_idx + 1 -> s_end_idx (min 1 bar)
+            # Breakout: last day
+            
+            # Find a meaningful shakeout start if possible
+            # Search for the first 'below_lifeline' or drop after b_end_idx
+            shaking_df = hist_df.filter((pl.col("date") > b_end_dt) & (pl.col("below_lifeline")))
+            
+            s_start_idx_candidate = -1
             if not shaking_df.is_empty():
-                s_start_dt = shaking_df["date"][0]
+                 # Find the index of this date in hist_df
+                 s_date = shaking_df["date"][0]
+                 # Get index efficiently (assuming sorted)
+                 # Since we are iterating last_day, performance is ok
+                 # For large scale, this should be optimized, but here it's per-stock
+                 temp_df = hist_df.with_row_index()
+                 idx_row = temp_df.filter(pl.col("date") == s_date).select("index").head(1)
+                 if not idx_row.is_empty():
+                     s_start_idx_candidate = idx_row.item(0, 0)
+
+            total_len = len(hist_df)
+            breakout_idx = total_len - 1
+            
+            # Define Boundaries strictly by index to prevent overlap
+            # 1. Breakout is at breakout_idx
+            # 2. Shakeout End is breakout_idx - 1
+            s_end_idx = max(0, breakout_idx - 1)
+            
+            # 3. Shakeout Start
+            if s_start_idx_candidate != -1 and s_start_idx_candidate <= s_end_idx and s_start_idx_candidate > b_end_idx:
+                s_start_idx = s_start_idx_candidate
             else:
-                s_start_dt = b_end_dt
-                
-            # 3. 寻找洗盘结束点：突破日的前一交易日
-            breakout_dt = row["date"]
-            # 找到突破日前一天的日期
-            before_breakout_df = hist_df.filter(pl.col("date") < breakout_dt).tail(1)
-            s_end_dt = before_breakout_df["date"][0] if not before_breakout_df.is_empty() else breakout_dt
+                # Default shakeout duration if not found or invalid
+                # Use min duration of 2 bars or whatever fits
+                s_start_idx = max(b_end_idx + 1, s_end_idx - 2) # At least last 3 bars including end
+            
+            if s_start_idx > s_end_idx: s_start_idx = s_end_idx # Minimal 1 bar
+            
+            # 4. Accumulation End
+            b_end_idx = max(0, s_start_idx - 1)
+            
+            # 5. Accumulation Start
+            b_start_idx = max(0, b_end_idx - w_build)
+            
+            # Map back to dates
+            b_start_dt = hist_df["date"][b_start_idx]
+            b_end_dt = hist_df["date"][b_end_idx]
+            s_start_dt = hist_df["date"][s_start_idx]
+            s_end_dt = hist_df["date"][s_end_idx]
+            breakout_dt = row["date"] # Keep as is
             
             results.append(StrategyResult(
                 strategy_name=self.name,
                 stock_symbol=symbol,
                 stock_name=symbol_map.get(symbol, "Unknown"),
                 match_date=datetime.now(),
-                reason=f"主力运作模型 (Polars 加速: 洗盘结束 + {reason})",
+                reason=f"主力运作模型 ({self.timeframe}级别: 洗盘结束 + {reason})",
                 extra_data={
-                    "box_range": f"{round(row['range_60']*100, 1)}%",
-                    "vol_ratio": round(row['volume']/row['v_ma20'], 2),
+                    "box_range": f"{round(row['range_box']*100, 1)}%",
+                    "vol_ratio": round(row['volume']/row['v_ma_long'], 2),
                     "ma5": round(row['ma5'], 2),
                     "ma20": round(row['ma20'], 2),
                     "building_start": b_start_dt.strftime('%Y-%m-%d'),
@@ -264,23 +349,22 @@ class MainForceCycleStrategy(BaseStrategy):
 
 class MAConvergenceBreakoutStrategy(BaseStrategy):
     """
-    EXPMA+KDJ 共振启动策略 (周线级别):
-    以周 K 线为基准，捕捉中期趋势的大级别启动点。
+    EXPMA 趋势启动策略:
+    以指定周期 K 线为基准，捕捉趋势启动点。
     
     特征:
-    1. 周 EXPMA(12, 50) 多头排列: 快线在慢线上方，确立中期上涨趋势。
-    2. 周 KDJ 低位金叉/反转: 启动前 KDJ 在低位 (J<40) 发生金叉，意味着周线级别的调整结束。
-    3. 周均线粘合与放量: 长期横盘后，周均线高度粘合，随后放量突破。
+    1. EXPMA(12, 50) 多头排列: 快线在慢线上方，确立中期上涨趋势。
+    2. 均线粘合与放量: 长期横盘后，均线高度粘合，随后放量突破。
     """
-    def __init__(self, data_fetcher):
-        super().__init__("EXPMA+KDJ 共振启动 (周线)", data_fetcher)
+    def __init__(self, data_fetcher, timeframe="weekly"):
+        super().__init__("EXPMA 趋势启动", data_fetcher, timeframe)
 
     def screen(self, stock_list: List[StockInfo]) -> List[StrategyResult]:
         results = []
         from loguru import logger
         import time
         
-        logger.info(f"Executing {self.name} strategy (Polars Rust Engine - Weekly Mode)...")
+        logger.info(f"Executing {self.name} strategy (Polars Rust Engine) on {self.timeframe}...")
         start_exec_time = time.time()
         
         # --- 1. 数据准备 ---
@@ -298,32 +382,15 @@ class MAConvergenceBreakoutStrategy(BaseStrategy):
             
         df_daily = pl.concat(all_dfs).sort(["symbol", "date"])
         
-        # --- 1.5 日线转周线 (Resample) ---
-        # 使用 group_by_dynamic 按周聚合
-        # 注意：这里我们简单地将每周对其到周一(1w)，并取该周的最后一个交易日作为 date
-        df = df_daily.group_by_dynamic(
-            "date", 
-            every="1w", 
-            group_by="symbol", 
-            closed="left" # 周一到周日
-        ).agg([
-            pl.col("open").first(),
-            pl.col("high").max(),
-            pl.col("low").min(),
-            pl.col("close").last(),
-            pl.col("volume").sum(),
-            pl.col("date").last().alias("week_end_date") # 保留该周实际的最后交易日
-        ]).with_columns(
-            pl.col("week_end_date").alias("date") # 覆盖原来的 date 也就是周一
-        ).drop("week_end_date").sort(["symbol", "date"])
+        # --- 1.5 重采样 (Resample) ---
+        # 使用基类提供的通用重采样方法
+        df = self.resample_data(df_daily)
 
-        # --- 2. 向量化计算指标 (基于周线) ---
+        # --- 2. 向量化计算指标 ---
         # EXPMA 计算函数
         def pl_expma(span):
             return pl.col("close").ewm_mean(span=span, adjust=False)
             
-        # KDJ 计算函数 (9, 3, 3)
-        
         df = df.lazy().group_by("symbol").agg([
             pl.all().sort_by("date"),
         ]).explode(pl.exclude("symbol")).with_columns([
@@ -340,20 +407,6 @@ class MAConvergenceBreakoutStrategy(BaseStrategy):
             # 成交量均线 (周均量)
             pl.col("volume").rolling_mean(window_size=5).alias("v_ma5"), # 5周均量
             pl.col("volume").rolling_mean(window_size=20).alias("v_ma20"), # 20周均量
-            
-            # KDJ 基础数据 RSV
-            pl.col("low").rolling_min(window_size=9).alias("low_9"),
-            pl.col("high").rolling_max(window_size=9).alias("high_9"),
-        ]).with_columns([
-            # RSV 计算
-            ((pl.col("close") - pl.col("low_9")) / (pl.col("high_9") - pl.col("low_9")) * 100).fill_nan(50).alias("rsv")
-        ]).with_columns([
-            # K, D 计算
-            pl.col("rsv").ewm_mean(com=2, adjust=False).alias("K"),
-        ]).with_columns([
-            pl.col("K").ewm_mean(com=2, adjust=False).alias("D"),
-        ]).with_columns([
-            (3 * pl.col("K") - 2 * pl.col("D")).alias("J")
         ]).with_columns([
             # 均线极值 (用于粘合判定)
             pl.max_horizontal("ma5", "ma10", "ma20", "ma60").alias("ma_max"),
@@ -362,7 +415,6 @@ class MAConvergenceBreakoutStrategy(BaseStrategy):
             # 辅助判定：上周数据
             pl.col("expma12").shift(1).over("symbol").alias("prev_expma12"),
             pl.col("expma50").shift(1).over("symbol").alias("prev_expma50"),
-            pl.col("J").shift(1).over("symbol").alias("prev_J"),
         ]).with_columns([
             # 均线粘合度
             ((pl.col("ma_max") - pl.col("ma_min")) / pl.col("ma_min")).alias("convergence_rate"),
@@ -373,8 +425,6 @@ class MAConvergenceBreakoutStrategy(BaseStrategy):
             (pl.col("convergence_rate").rolling_mean(window_size=5).shift(1).over("symbol") < 0.15).alias("was_converged"),
             # 判定波动率 (放宽逻辑：最近5周平均波动率 < 40% - 周线级别波动会大一点)
             (pl.col("range_60").rolling_mean(window_size=5).shift(1).over("symbol") < 0.40).alias("low_volatility"),
-            # 判定 KDJ 低位 (最近 10 周内 J 值曾低于 40)
-            (pl.col("J").rolling_min(window_size=10).shift(1).over("symbol") < 40).alias("was_low_kdj")
         ]).collect()
 
         # --- 3. 筛选逻辑 ---
@@ -386,14 +436,6 @@ class MAConvergenceBreakoutStrategy(BaseStrategy):
             # 1. 多头排列: 12周 > 50周
             # 2. 或者本周刚金叉
             (pl.col("expma12") >= pl.col("expma50") * 0.995) & 
-            
-            # C. KDJ 特征: 
-            # 1. 低位启动: 过去 10 周内有过 J < 40
-            # 2. 趋势向上: J > prev_J
-            # 3. 强势区: 本周 J > 40
-            pl.col("was_low_kdj") &
-            (pl.col("J") > pl.col("prev_J")) &
-            (pl.col("J") > 40) &
             
             # D. 突破特征:
             (pl.col("close") > pl.col("open") * 1.02) &  # 周线实体阳线 > 2%
@@ -409,17 +451,16 @@ class MAConvergenceBreakoutStrategy(BaseStrategy):
                 stock_symbol=symbol,
                 stock_name=symbol_map.get(symbol, "Unknown"),
                 match_date=datetime.now(),
-                reason=f"周线共振启动 (周EXPMA多头 + 周KDJ低位金叉 + 周线放量)",
+                reason=f"{self.timeframe}共振启动 (EXPMA多头 + 放量)",
                 extra_data={
                     "convergence": f"{round(row['convergence_rate']*100, 1)}%",
                     "expma_gap": round(row['expma12'] - row['expma50'], 3),
-                    "kdj_j": round(row['J'], 1),
                     "breakout_price": row['close']
                 }
             ))
             
         end_exec_time = time.time()
-        logger.info(f"Polars Weekly EXPMA+KDJ screening completed in {end_exec_time - start_exec_time:.2f} seconds. Found {len(results)} matches.")
+        logger.info(f"Polars Weekly EXPMA screening completed in {end_exec_time - start_exec_time:.2f} seconds. Found {len(results)} matches.")
         return results
 
 class HighPriceStrategy(BaseStrategy):
@@ -509,8 +550,8 @@ class BottomFishingStrategy(BaseStrategy):
     3. 计算趋势线与支撑线的交叉点
     4. 突破交叉点且放量时发出买入信号
     """
-    def __init__(self, data_fetcher, peak_window: int = 5, consolidation_days: int = 5):
-        super().__init__("下跌抄底三步法", data_fetcher)
+    def __init__(self, data_fetcher, peak_window: int = 5, consolidation_days: int = 5, timeframe="daily"):
+        super().__init__("下跌抄底三步法", data_fetcher, timeframe)
         self.peak_window = peak_window
         self.consolidation_days = consolidation_days
 
@@ -519,37 +560,108 @@ class BottomFishingStrategy(BaseStrategy):
         from loguru import logger
         import numpy as np
 
-        logger.info(f"Executing {self.name} strategy (Long-term mode)...")
+        logger.info(f"Executing {self.name} strategy (Long-term mode) on {self.timeframe}...")
+        
+        # Note: BottomFishingStrategy logic is currently pandas-based and relies on self.get_k_data
+        # which by default fetches daily data.
+        # To support weekly/monthly, we need to adapt get_k_data or manually resample here.
+        # Given the complexity of converting this specific strategy to Polars+Resampling on the fly,
+        # we will add a basic warning if not daily, but attempt to run on resampled data if we can.
+        
+        # However, BaseStrategy.get_k_data returns a Pandas DataFrame.
+        # Let's try to stick to daily for now or implement a basic resampler for pandas if needed.
+        # But wait, the user asked for "generic".
+        
+        # Let's modify get_k_data in BaseStrategy or just fetch more data and resample here.
+        # For now, let's keep it daily-based but log a warning if timeframe != daily,
+        # OR better: use Polars to fetch and resample for this strategy too.
+        
+        # To strictly follow the "generic" request, we should probably rewrite this to use Polars 
+        # like the others, but that's a big refactor. 
+        # Let's just update the signature for now to avoid crash in main.py.
         
         for stock in stock_list:
-            # 1. Fetch 250 days of K-line data to capture major yearly trends
-            df = self.get_k_data(stock.symbol, days=250)
-            if len(df) < 60: # Need enough data for meaningful trend
+            # 1. Determine fetch duration based on timeframe
+            fetch_days = 250
+            if self.timeframe in ['weekly', 'week', '1w']:
+                fetch_days = 1000 # ~3 years for weekly analysis
+            elif self.timeframe in ['monthly', 'month', '1mo']:
+                fetch_days = 2500 # ~7-8 years for monthly analysis
+                
+            # Fetch K-line data
+            df = self.get_k_data(stock.symbol, days=fetch_days)
+            
+            # If timeframe is not daily, we should ideally resample df here.
+            # Since df is pandas, we can use pandas resampling.
+            if self.timeframe != 'daily':
+                # Convert to datetime index
+                if 'date' in df.columns:
+                    df['date'] = pd.to_datetime(df['date'])
+                    df.set_index('date', inplace=True)
+                
+                # Update 'M' to 'ME' to fix FutureWarning
+                rule = 'W' if self.timeframe in ['weekly', 'week', '1w'] else 'ME'
+                # Resample logic for OHLCV
+                # Use 'closed="left", label="left"' to match standard convention if needed, 
+                # but default is usually fine for pandas. 
+                # Note: Pandas resample defaults: W (Sunday), M (Month end).
+                df_resampled = df.resample(rule).agg({
+                    'open': 'first',
+                    'high': 'max',
+                    'low': 'min',
+                    'close': 'last',
+                    'volume': 'sum'
+                }).dropna()
+                
+                # Reset index to keep logic compatible
+                df = df_resampled.reset_index()
+            
+            # Adjust minimum bar requirement based on timeframe
+            min_bars = 60
+            if self.timeframe in ['weekly', 'week', '1w']:
+                min_bars = 30 # Relax for weekly (30 weeks ~ 7 months)
+            elif self.timeframe in ['monthly', 'month', '1mo']:
+                min_bars = 12 # Relax for monthly (12 months = 1 year)
+                
+            if len(df) < min_bars: 
                 continue
             
             highs = df['high'].values
             lows = df['low'].values
             closes = df['close'].values
             
-            # 2. Find the major high point (H1) in the last 250 days
-            # We look for H1 that happened at least 30 days ago to allow for a trend to form
-            lookback_data = df.iloc[:-20] 
+            # 2. Find the major high point (H1)
+            # Scale lookback parameters based on timeframe
+            if self.timeframe in ['weekly', 'week', '1w']:
+                exclude_recent = 5   # Exclude last 5 weeks
+                h1_age_limit = 10    # H1 must be at least 10 weeks old
+                peak_window = 3      # Local peak +/- 3 weeks
+            elif self.timeframe in ['monthly', 'month', '1mo']:
+                exclude_recent = 2
+                h1_age_limit = 4
+                peak_window = 2
+            else: # Daily
+                exclude_recent = 20
+                h1_age_limit = 40
+                peak_window = 10
+
+            lookback_data = df.iloc[:-exclude_recent] 
             if lookback_data.empty: continue
             
             idx1 = lookback_data['high'].argmax()
             h1 = highs[idx1]
-            h1_date = df.index[idx1]
+            h1_date = df.index[idx1] if isinstance(df.index, pd.DatetimeIndex) else df['date'].iloc[idx1]
             
             # 3. Find a significant second high (H2) after H1
             # H2 must be lower than H1 and should be a local peak
-            if idx1 >= len(df) - 40: # H1 too recent
+            if idx1 >= len(df) - h1_age_limit: # H1 too recent
                 continue
                 
             post_h1_highs = highs[idx1+1:]
             
             # Use a sliding window to find local peaks after H1
             peaks_after_h1 = []
-            window = 10 # Larger window for major peaks
+            window = peak_window 
             for i in range(idx1 + window + 1, len(highs) - window):
                 if highs[i] == max(highs[i-window : i+window+1]):
                     if highs[i] < h1 * 0.95: # Must be significantly lower than H1
@@ -595,15 +707,15 @@ class BottomFishingStrategy(BaseStrategy):
             
             # 6. Intersection check
             if m >= 0: continue # Not a downward trend
-            x_cross = (low_val - b) / m
+            # x_cross = (low_val - b) / m # Not used explicitly but good for debugging
             
-            # 7. Signal Detection: Look for a RECENT breakout (within last 10 trading days)
+            # 7. Signal Detection: Look for a RECENT breakout
             current_idx = len(df) - 1
             recent_signal = None
             
-            # Check the last 10 bars for the FIRST breakout signal
-            # We want to catch it when it's fresh (last 1-2 weeks)
-            check_range = range(max(0, current_idx - 10), current_idx + 1)
+            # Check range logic
+            check_len = 3 if self.timeframe != 'daily' else 10
+            check_range = range(max(0, current_idx - check_len), current_idx + 1)
             
             for i in check_range:
                 price_at_i = closes[i]
@@ -612,11 +724,15 @@ class BottomFishingStrategy(BaseStrategy):
                 # Signal: Price breakout + Volume confirmation
                 if price_at_i > trendline_at_i * 1.03: # 3% breakout
                     # Volume confirmation at day i
-                    avg_vol_at_i = df['volume'].iloc[max(0, i-10):i].mean()
+                    # For volume MA, use dynamic window
+                    vol_window = 5 if self.timeframe != 'daily' else 10
+                    avg_vol_at_i = df['volume'].iloc[max(0, i-vol_window):i].mean()
+                    
                     if avg_vol_at_i > 0 and df['volume'].iloc[i] >= avg_vol_at_i * 1.3:
+                        signal_date = df.index[i] if isinstance(df.index, pd.DatetimeIndex) else df['date'].iloc[i]
                         recent_signal = {
                             "index": i,
-                            "date": df.index[i],
+                            "date": signal_date,
                             "price": price_at_i,
                             "trendline": trendline_at_i,
                             "vol_ratio": df['volume'].iloc[i]/avg_vol_at_i
@@ -628,20 +744,24 @@ class BottomFishingStrategy(BaseStrategy):
                 signal_date = recent_signal["date"]
                 days_ago = current_idx - recent_signal["index"]
                 
+                # Handle h1/h2 dates for display
+                h1_d = df.index[idx1] if isinstance(df.index, pd.DatetimeIndex) else df['date'].iloc[idx1]
+                h2_d = df.index[idx2] if isinstance(df.index, pd.DatetimeIndex) else df['date'].iloc[idx2]
+
                 results.append(StrategyResult(
                     strategy_name=self.name,
                     stock_symbol=stock.symbol,
                     stock_name=stock.name,
                     match_date=datetime.now(),
-                    reason=f"最近 {days_ago} 天内发生突破。信号日期: {signal_date.strftime('%Y-%m-%d')}, 突破价: {recent_signal['price']:.2f}, 压力线: {recent_signal['trendline']:.2f}, 放量: {recent_signal['vol_ratio']:.1f}倍",
+                    reason=f"[{self.timeframe}] 最近 {days_ago} 周期内突破。信号: {signal_date.strftime('%Y-%m-%d')}, 突破价: {recent_signal['price']:.2f}, 压力线: {recent_signal['trendline']:.2f}, 放量: {recent_signal['vol_ratio']:.1f}倍",
                     extra_data={
                         "support_price": round(low_val, 2),
                         "trendline_price": round(recent_signal['trendline'], 2),
                         "current_trendline_price": round(m * current_idx + b, 2),
                         "volume_ratio": round(recent_signal['vol_ratio'], 2),
                         "stop_loss": round(low_val * 0.97, 2),
-                        "h1_date": df.index[idx1].strftime('%Y-%m-%d'),
-                        "h2_date": df.index[idx2].strftime('%Y-%m-%d'),
+                        "h1_date": h1_d.strftime('%Y-%m-%d'),
+                        "h2_date": h2_d.strftime('%Y-%m-%d'),
                         "h1_price": float(h1),
                         "h2_price": float(h2),
                         "m": float(m),

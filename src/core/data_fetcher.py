@@ -254,12 +254,25 @@ class SqliteDataFetcher(BaseDataFetcher):
     def __init__(self, db: Database):
         self.db = db
         self.cache = {} # Cache for K-line data: symbol -> pd.DataFrame
+        self.cache_start_date = None
+        self.cache_end_date = None
 
     def prefetch_all(self, start_date: str, end_date: str):
         """
         Optimize screening by loading all necessary K-line data into memory at once.
         This avoids thousands of individual SQLite queries.
+        If cache is already populated AND covers the requested date range, it will skip re-fetching.
         """
+        # Check if cache covers the requested range
+        # We need to ensure we have data AT LEAST from start_date to end_date
+        # Note: String comparison works for ISO dates (YYYY-MM-DD)
+        if self.cache and self.cache_start_date and self.cache_end_date:
+            if start_date >= self.cache_start_date and end_date <= self.cache_end_date:
+                logger.info(f"SQLITE: Cache range ({self.cache_start_date} -> {self.cache_end_date}) covers requested ({start_date} -> {end_date}). Skipping prefetch.")
+                return
+            else:
+                logger.info(f"SQLITE: Cache range ({self.cache_start_date} -> {self.cache_end_date}) insufficient for requested ({start_date} -> {end_date}). Refetching...")
+
         logger.info(f"SQLITE: Prefetching ALL K-lines from {start_date} to {end_date}...")
         self.cache = {} # Clear existing cache
         df_all = self.db.get_all_klines(start_date, end_date)
@@ -271,6 +284,10 @@ class SqliteDataFetcher(BaseDataFetcher):
                 # Prepare the dataframe: drop symbol column, set date as index, sort
                 clean_group = group.drop(columns=['symbol']).set_index('date').sort_index()
                 self.cache[symbol] = clean_group
+            
+            # Update cache metadata
+            self.cache_start_date = start_date
+            self.cache_end_date = end_date
             logger.info(f"SQLITE: Successfully prefetched data for {len(self.cache)} symbols.")
         else:
             logger.warning("SQLITE: Prefetch returned no data. Check database content.")

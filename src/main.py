@@ -47,7 +47,11 @@ st.markdown("""
 st.title("📈 A股选股工具")
 
 # Initialize database
-db = Database()
+@st.cache_resource
+def get_database():
+    return Database()
+
+db = get_database()
 
 # Sidebar for configuration
 st.sidebar.header("数据源配置")
@@ -55,11 +59,20 @@ data_source = st.sidebar.selectbox("选择数据源", ["SQLite数据库 (推荐)
 
 # Common API URL input
 api_url = st.sidebar.text_input("API Base URL", "http://127.0.0.1:8080")
-http_fetcher = HttpDataFetcher(api_base_url=api_url)
+
+# Cache HttpDataFetcher to avoid recreating it unless URL changes
+if 'http_fetcher' not in st.session_state or st.session_state.get('api_url') != api_url:
+    st.session_state['http_fetcher'] = HttpDataFetcher(api_base_url=api_url)
+    st.session_state['api_url'] = api_url
+
+http_fetcher = st.session_state['http_fetcher']
 data_manager = DataManager(http_fetcher, db)
 
 if data_source == "SQLite数据库 (推荐)":
-    fetcher = SqliteDataFetcher(db)
+    # Persist SqliteDataFetcher in session state to keep the K-line cache
+    if 'sqlite_fetcher' not in st.session_state:
+        st.session_state['sqlite_fetcher'] = SqliteDataFetcher(db)
+    fetcher = st.session_state['sqlite_fetcher']
 elif data_source == "HTTP实时接口":
     fetcher = http_fetcher
 else:
@@ -97,6 +110,9 @@ if st.sidebar.button("同步全 market K 线 (增量)"):
 
     success, total = data_manager.sync_all_klines(progress_callback=update_progress)
     if success > 0:
+        # Clear cache to force reload fresh data
+        if 'sqlite_fetcher' in st.session_state:
+            st.session_state['sqlite_fetcher'].cache = {}
         st.sidebar.success(f"同步完成: {success}/{total}")
         st.rerun()
     else:
@@ -134,6 +150,8 @@ if st.sidebar.button("🛠️ 修复当日异常数据"):
                 
             # 注意：sync_all_klines 内部会再次调用 sync_stock_list，确保数据最新
             success, total = data_manager.sync_all_klines(progress_callback=update_progress_fix)
+            if 'sqlite_fetcher' in st.session_state:
+                st.session_state['sqlite_fetcher'].cache = {}
             st.sidebar.success(f"修复完成！")
             st.rerun()
         else:
@@ -142,10 +160,27 @@ if st.sidebar.button("🛠️ 修复当日异常数据"):
 # Strategy selection
 st.sidebar.divider()
 st.sidebar.header("选股策略")
+
+# Timeframe Selection
+timeframe = st.sidebar.selectbox(
+    "K线周期",
+    ["日线", "周线", "月线"],
+    index=1,
+    help="选择策略运行的 K 线周期 (日/周/月)"
+)
+
+# Map UI selection to internal timeframe string
+timeframe_map = {
+    "日线": "daily",
+    "周线": "weekly",
+    "月线": "monthly"
+}
+selected_tf = timeframe_map[timeframe]
+
 selected_strategies = st.sidebar.multiselect(
     "选择要运行的策略",
-    ["高价股策略", "价格涨幅策略", "沪市二连板策略", "下跌抄底三步法", "多指标共振策略", "主力运作全景图", "周线共振启动 (EXPMA+KDJ)"],
-    default=["周线共振启动 (EXPMA+KDJ)"]
+    ["高价股策略", "价格涨幅策略", "沪市二连板策略", "下跌抄底三步法", "多指标共振策略", "主力运作全景图", "EXPMA 趋势启动"],
+    default=["EXPMA 趋势启动"]
 )
 
 # Engine setup
@@ -160,28 +195,47 @@ if "价格涨幅策略" in selected_strategies:
     engine.register_strategy(PriceChangeStrategy(fetcher, min_change_pct=min_change))
 
 if "沪市二连板策略" in selected_strategies:
+    # Note: ConsecutiveLimitUp is strictly daily logic, but we pass the tf anyway
     engine.register_strategy(ConsecutiveLimitUpStrategy(fetcher))
 
 if "下跌抄底三步法" in selected_strategies:
-    engine.register_strategy(BottomFishingStrategy(fetcher))
+    engine.register_strategy(BottomFishingStrategy(fetcher, timeframe=selected_tf)) # Updated constructor if applicable
 
 if "多指标共振策略" in selected_strategies:
-    engine.register_strategy(MultiIndicatorStrategy(fetcher))
+    engine.register_strategy(MultiIndicatorStrategy(fetcher, timeframe=selected_tf))
 
 if "主力运作全景图" in selected_strategies:
-    engine.register_strategy(MainForceCycleStrategy(fetcher))
+    engine.register_strategy(MainForceCycleStrategy(fetcher, timeframe=selected_tf))
 
-if "周线共振启动 (EXPMA+KDJ)" in selected_strategies:
-    engine.register_strategy(MAConvergenceBreakoutStrategy(fetcher))
+if "EXPMA 趋势启动" in selected_strategies:
+    engine.register_strategy(MAConvergenceBreakoutStrategy(fetcher, timeframe=selected_tf))
 
 if st.sidebar.button("开始选股", type="primary", width="stretch"):
-    with st.spinner("正在遍历 A 股全市场股票..."):
-        results = engine.run_all()
-        st.session_state['screening_results'] = results
-        # Clear current project name when new screening starts
-        if 'current_project_name' in st.session_state:
-            del st.session_state['current_project_name']
-        st.success("选股完成！")
+    # Create progress container in the main area (sidebar is too narrow for text)
+    progress_container = st.empty()
+    progress_bar = progress_container.progress(0)
+    status_text = st.empty()
+    
+    def on_progress(current, total, msg):
+        progress_bar.progress(current / total)
+        status_text.text(msg)
+        
+    with st.spinner("正在初始化选股引擎..."):
+        try:
+            results = engine.run_all(progress_callback=on_progress)
+            st.session_state['screening_results'] = results
+            # Clear current project name when new screening starts
+            if 'current_project_name' in st.session_state:
+                del st.session_state['current_project_name']
+            
+            # Clear progress UI
+            progress_container.empty()
+            status_text.empty()
+            st.success("选股完成！")
+        except Exception as e:
+            st.error(f"选股过程中发生错误: {str(e)}")
+            import traceback
+            st.error(traceback.format_exc())
 
 # Historical Screening Projects
 st.sidebar.divider()
@@ -351,19 +405,55 @@ if 'screening_results' in st.session_state:
                 status_placeholder.info(f"{source_tag} 正在请求 {selected_option} 的 K 线数据...")
                 
                 try:
-                    # Get last 250 days of data to match strategy lookback
+                    # Get K-line data based on selected timeframe
                     from datetime import datetime, timedelta
                     end_date = datetime.now()
-                    start_date = end_date - timedelta(days=250)
                     
-                    k_data = fetcher.fetch_k_data(
+                    # Determine data range
+                    fetch_days = 250 # Default for daily
+                    if selected_tf in ['weekly', 'week', '1w']:
+                        fetch_days = 1000
+                    elif selected_tf in ['monthly', 'month', '1mo']:
+                        fetch_days = 3000
+                        
+                    start_date = end_date - timedelta(days=fetch_days)
+                    
+                    k_data_daily = fetcher.fetch_k_data(
                         symbol, 
                         start_date.strftime('%Y-%m-%d'), 
                         end_date.strftime('%Y-%m-%d')
                     )
                     
+                    # Resample data if needed
+                    k_data = k_data_daily
+                    if selected_tf != 'daily' and not k_data.empty:
+                        import polars as pl
+                        # Convert to Polars for easy resampling
+                        pdf = pl.from_pandas(k_data.reset_index())
+                        
+                        rule = "1w" if selected_tf in ['weekly', 'week', '1w'] else "1mo"
+                        
+                        # Dynamic resampling using Polars (consistent with strategies)
+                        q = pdf.sort("date").group_by_dynamic(
+                            "date", 
+                            every=rule, 
+                            closed="left"
+                        ).agg([
+                            pl.col("open").first(),
+                            pl.col("high").max(),
+                            pl.col("low").min(),
+                            pl.col("close").last(),
+                            pl.col("volume").sum(),
+                            pl.col("date").last().alias("period_end_date")
+                        ]).with_columns(
+                            pl.col("period_end_date").alias("date")
+                        ).drop("period_end_date").sort("date")
+                        
+                        # Convert back to Pandas for plotting
+                        k_data = q.to_pandas().set_index("date")
+                    
                     if not k_data.empty:
-                        status_placeholder.success(f"✅ 已成功获取 {selected_option} 的 {len(k_data)} 条 K 线记录")
+                        status_placeholder.success(f"✅ 已成功获取 {selected_option} 的 {len(k_data)} 条 {timeframe} K 线记录")
                         
                         # --- 计算技术指标 ---
                         df = k_data.copy()
@@ -421,7 +511,12 @@ if 'screening_results' in st.session_state:
                             x=df.index, y=df['volume'],
                             name="成交量",
                             marker_color=colors,
-                            opacity=0.8
+                            opacity=0.8,
+                            # Prevent overlap by setting bargap manually if needed, 
+                            # but Plotly usually handles this well unless dates are messy.
+                            # We can force using 'category' type for x-axis if rangebreaks don't work well,
+                            # but rangebreaks are preferred.
+                            # Setting bargap globally in layout is better.
                         ), row=2, col=1)
 
                         # 3. MACD (Row 3)
@@ -449,6 +544,7 @@ if 'screening_results' in st.session_state:
                             paper_bgcolor='#0E1117',
                             margin=dict(l=10, r=10, t=50, b=10),
                             showlegend=False,
+                            bargap=0.2, # Fix overlapping bars
                             # 进一步调暗网格线
                             xaxis=dict(gridcolor='#262730', zerolinecolor='#262730'),
                             yaxis=dict(gridcolor='#262730', zerolinecolor='#262730'),
@@ -461,27 +557,50 @@ if 'screening_results' in st.session_state:
                         )
                         
                         # Remove non-trading days (weekends and holidays)
-                        all_days = pd.date_range(start=df.index.min(), end=df.index.max())
-                        holidays = all_days.difference(df.index)
-                        
-                        fig.update_xaxes(rangebreaks=[dict(values=holidays)])
+                        # NOTE: For weekly/monthly data, rangebreaks might cause issues if not aligned perfectly.
+                        # For daily, it works great. For weekly/monthly, we might just want to use category axis 
+                        # OR ensure rangebreaks are only applied for daily.
+                        if selected_tf == 'daily':
+                            all_days = pd.date_range(start=df.index.min(), end=df.index.max())
+                            holidays = all_days.difference(df.index)
+                            fig.update_xaxes(rangebreaks=[dict(values=holidays)])
+                        else:
+                            # For weekly/monthly, use category axis to avoid wide gaps/bars
+                            # This treats each bar as a discrete category, packing them tightly
+                            fig.update_xaxes(type='category')
                         
                         # --- ADD DRAWING FOR BOTTOM FISHING STRATEGY ---
-                        # (保持原有逻辑，但需要指定 row=1, col=1)
+                        # IMPORTANT: Ensure the dates from strategy results match the K-line chart dates.
+                        # Strategy results might be computed on a different timeframe or date alignment.
+                        # For visualization, we should try to map strategy dates to the nearest available date in df.
+                        
+                        def find_nearest_date(target_date_str, index):
+                            try:
+                                target = pd.to_datetime(target_date_str)
+                                # Find nearest index
+                                nearest_idx = index.get_indexer([target], method='nearest')[0]
+                                return index[nearest_idx]
+                            except:
+                                return target_date_str
+
                         for strategy_name, matches in results.items():
                             if strategy_name == "下跌抄底三步法":
                                 for match in matches:
                                     if match.stock_symbol == symbol:
                                         ed = match.extra_data
-                                        h1_date = ed.get("h1_date")
-                                        h2_date = ed.get("h2_date")
+                                        # Map dates to chart timeframe
+                                        h1_date = find_nearest_date(ed.get("h1_date"), df.index)
+                                        h2_date = find_nearest_date(ed.get("h2_date"), df.index)
+                                        signal_date = find_nearest_date(ed.get("signal_date"), df.index)
+                                        
                                         h1_price = ed.get("h1_price")
                                         h2_price = ed.get("h2_price")
+                                        signal_price = ed.get("signal_price")
                                         support_price = ed.get("support_price")
                                         
                                         # 1. Draw Support Line (Horizontal) - 在 Row 1
-                                        first_date_str = df.index[0].strftime('%Y-%m-%d')
-                                        last_date_str = df.index[-1].strftime('%Y-%m-%d')
+                                        first_date_str = df.index[0] # Use index object directly for Plotly
+                                        last_date_str = df.index[-1]
                                         fig.add_shape(type="line",
                                             x0=first_date_str, y0=support_price,
                                             x1=last_date_str, y1=support_price,
@@ -498,9 +617,6 @@ if 'screening_results' in st.session_state:
                                         )
                                         
                                         # 3. Mark H1, H2, and Signal Point - 在 Row 1
-                                        signal_date = ed.get("signal_date")
-                                        signal_price = ed.get("signal_price")
-                                        
                                         fig.add_trace(go.Scatter(
                                             x=[h1_date, h2_date, signal_date],
                                             y=[h1_price, h2_price, signal_price],
@@ -516,11 +632,12 @@ if 'screening_results' in st.session_state:
                                 for match in matches:
                                     if match.stock_symbol == symbol:
                                         ed = match.extra_data
-                                        b_start = ed.get("building_start")
-                                        b_end = ed.get("building_end")
-                                        s_start = ed.get("shaking_start")
-                                        s_end = ed.get("shaking_end")
-                                        breakout_date = ed.get("breakout_date")
+                                        # Map dates to chart timeframe
+                                        b_start = find_nearest_date(ed.get("building_start"), df.index)
+                                        b_end = find_nearest_date(ed.get("building_end"), df.index)
+                                        s_start = find_nearest_date(ed.get("shaking_start"), df.index)
+                                        s_end = find_nearest_date(ed.get("shaking_end"), df.index)
+                                        breakout_date = find_nearest_date(ed.get("breakout_date"), df.index)
                                         
                                         # 1. 绘制建仓期 (蓝色)
                                         fig.add_vrect(
@@ -538,18 +655,18 @@ if 'screening_results' in st.session_state:
                                             fillcolor="rgba(255, 255, 0, 0.1)",
                                             layer="below", line_width=0,
                                             annotation_text="洗盘期 (打压)",
-                                            annotation_position="top left",
+                                            annotation_position="bottom left", # Move to bottom to avoid overlap
                                             row=1, col=1
                                         )
                                         
                                         # 3. 标记突破点
-                                        last_date_str = df.index[-1].strftime('%Y-%m-%d')
+                                        last_date_str = df.index[-1]
                                         fig.add_vrect(
                                             x0=breakout_date, x1=last_date_str,
                                             fillcolor="rgba(255, 0, 0, 0.15)",
                                             layer="below", line_width=0,
                                             annotation_text="拉升启动",
-                                            annotation_position="top left",
+                                            annotation_position="top right", # Move to right
                                             row=1, col=1
                                         )
                                         
