@@ -20,7 +20,8 @@ from strategies.example_strategy import (
     ConsecutiveLimitUpStrategy, 
     BottomFishingStrategy,
     MultiIndicatorStrategy,
-    MainForceCycleStrategy
+    MainForceCycleStrategy,
+    MAConvergenceBreakoutStrategy
 )
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
@@ -143,8 +144,8 @@ st.sidebar.divider()
 st.sidebar.header("选股策略")
 selected_strategies = st.sidebar.multiselect(
     "选择要运行的策略",
-    ["高价股策略", "价格涨幅策略", "沪市二连板策略", "下跌抄底三步法", "多指标共振策略", "主力运作全景图"],
-    default=["主力运作全景图"]
+    ["高价股策略", "价格涨幅策略", "沪市二连板策略", "下跌抄底三步法", "多指标共振策略", "主力运作全景图", "周线共振启动 (EXPMA+KDJ)"],
+    default=["周线共振启动 (EXPMA+KDJ)"]
 )
 
 # Engine setup
@@ -169,6 +170,9 @@ if "多指标共振策略" in selected_strategies:
 
 if "主力运作全景图" in selected_strategies:
     engine.register_strategy(MainForceCycleStrategy(fetcher))
+
+if "周线共振启动 (EXPMA+KDJ)" in selected_strategies:
+    engine.register_strategy(MAConvergenceBreakoutStrategy(fetcher))
 
 if st.sidebar.button("开始选股", type="primary", width="stretch"):
     with st.spinner("正在遍历 A 股全市场股票..."):

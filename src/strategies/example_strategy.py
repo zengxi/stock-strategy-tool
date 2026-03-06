@@ -262,6 +262,166 @@ class MainForceCycleStrategy(BaseStrategy):
         logger.info(f"Polars Rust screening completed in {end_exec_time - start_exec_time:.2f} seconds. Found {len(results)} matches.")
         return results
 
+class MAConvergenceBreakoutStrategy(BaseStrategy):
+    """
+    EXPMA+KDJ 共振启动策略 (周线级别):
+    以周 K 线为基准，捕捉中期趋势的大级别启动点。
+    
+    特征:
+    1. 周 EXPMA(12, 50) 多头排列: 快线在慢线上方，确立中期上涨趋势。
+    2. 周 KDJ 低位金叉/反转: 启动前 KDJ 在低位 (J<40) 发生金叉，意味着周线级别的调整结束。
+    3. 周均线粘合与放量: 长期横盘后，周均线高度粘合，随后放量突破。
+    """
+    def __init__(self, data_fetcher):
+        super().__init__("EXPMA+KDJ 共振启动 (周线)", data_fetcher)
+
+    def screen(self, stock_list: List[StockInfo]) -> List[StrategyResult]:
+        results = []
+        from loguru import logger
+        import time
+        
+        logger.info(f"Executing {self.name} strategy (Polars Rust Engine - Weekly Mode)...")
+        start_exec_time = time.time()
+        
+        # --- 1. 数据准备 ---
+        symbol_map = {s.symbol: s.name for s in stock_list}
+        all_dfs = []
+        
+        if hasattr(self.data_fetcher, 'cache') and self.data_fetcher.cache:
+            for symbol, df in self.data_fetcher.cache.items():
+                if symbol in symbol_map:
+                    pdf = pl.from_pandas(df.reset_index())
+                    pdf = pdf.with_columns(pl.lit(symbol).alias("symbol"))
+                    all_dfs.append(pdf)
+        
+        if not all_dfs: return []
+            
+        df_daily = pl.concat(all_dfs).sort(["symbol", "date"])
+        
+        # --- 1.5 日线转周线 (Resample) ---
+        # 使用 group_by_dynamic 按周聚合
+        # 注意：这里我们简单地将每周对其到周一(1w)，并取该周的最后一个交易日作为 date
+        df = df_daily.group_by_dynamic(
+            "date", 
+            every="1w", 
+            group_by="symbol", 
+            closed="left" # 周一到周日
+        ).agg([
+            pl.col("open").first(),
+            pl.col("high").max(),
+            pl.col("low").min(),
+            pl.col("close").last(),
+            pl.col("volume").sum(),
+            pl.col("date").last().alias("week_end_date") # 保留该周实际的最后交易日
+        ]).with_columns(
+            pl.col("week_end_date").alias("date") # 覆盖原来的 date 也就是周一
+        ).drop("week_end_date").sort(["symbol", "date"])
+
+        # --- 2. 向量化计算指标 (基于周线) ---
+        # EXPMA 计算函数
+        def pl_expma(span):
+            return pl.col("close").ewm_mean(span=span, adjust=False)
+            
+        # KDJ 计算函数 (9, 3, 3)
+        
+        df = df.lazy().group_by("symbol").agg([
+            pl.all().sort_by("date"),
+        ]).explode(pl.exclude("symbol")).with_columns([
+            # 基础均线 (用于粘合判定)
+            pl.col("close").rolling_mean(window_size=5).alias("ma5"),
+            pl.col("close").rolling_mean(window_size=10).alias("ma10"),
+            pl.col("close").rolling_mean(window_size=20).alias("ma20"),
+            pl.col("close").rolling_mean(window_size=60).alias("ma60"),
+            
+            # EXPMA 指标
+            pl_expma(12).alias("expma12"),
+            pl_expma(50).alias("expma50"),
+            
+            # 成交量均线 (周均量)
+            pl.col("volume").rolling_mean(window_size=5).alias("v_ma5"), # 5周均量
+            pl.col("volume").rolling_mean(window_size=20).alias("v_ma20"), # 20周均量
+            
+            # KDJ 基础数据 RSV
+            pl.col("low").rolling_min(window_size=9).alias("low_9"),
+            pl.col("high").rolling_max(window_size=9).alias("high_9"),
+        ]).with_columns([
+            # RSV 计算
+            ((pl.col("close") - pl.col("low_9")) / (pl.col("high_9") - pl.col("low_9")) * 100).fill_nan(50).alias("rsv")
+        ]).with_columns([
+            # K, D 计算
+            pl.col("rsv").ewm_mean(com=2, adjust=False).alias("K"),
+        ]).with_columns([
+            pl.col("K").ewm_mean(com=2, adjust=False).alias("D"),
+        ]).with_columns([
+            (3 * pl.col("K") - 2 * pl.col("D")).alias("J")
+        ]).with_columns([
+            # 均线极值 (用于粘合判定)
+            pl.max_horizontal("ma5", "ma10", "ma20", "ma60").alias("ma_max"),
+            pl.min_horizontal("ma5", "ma10", "ma20", "ma60").alias("ma_min"),
+            
+            # 辅助判定：上周数据
+            pl.col("expma12").shift(1).over("symbol").alias("prev_expma12"),
+            pl.col("expma50").shift(1).over("symbol").alias("prev_expma50"),
+            pl.col("J").shift(1).over("symbol").alias("prev_J"),
+        ]).with_columns([
+            # 均线粘合度
+            ((pl.col("ma_max") - pl.col("ma_min")) / pl.col("ma_min")).alias("convergence_rate"),
+            # 60周箱体振幅 (约等于1年多)
+            ((pl.col("high").rolling_max(60) - pl.col("low").rolling_min(60)) / pl.col("low").rolling_min(60)).alias("range_60"),
+        ]).with_columns([
+            # 判定均线粘合 (放宽逻辑：最近5周平均粘合度 < 15%)
+            (pl.col("convergence_rate").rolling_mean(window_size=5).shift(1).over("symbol") < 0.15).alias("was_converged"),
+            # 判定波动率 (放宽逻辑：最近5周平均波动率 < 40% - 周线级别波动会大一点)
+            (pl.col("range_60").rolling_mean(window_size=5).shift(1).over("symbol") < 0.40).alias("low_volatility"),
+            # 判定 KDJ 低位 (最近 10 周内 J 值曾低于 40)
+            (pl.col("J").rolling_min(window_size=10).shift(1).over("symbol") < 40).alias("was_low_kdj")
+        ]).collect()
+
+        # --- 3. 筛选逻辑 ---
+        last_day = df.group_by("symbol").tail(1).filter(
+            # A. 趋势形态: 均线粘合 + 窄幅震荡 (潜伏特征)
+            pl.col("was_converged") & pl.col("low_volatility") &
+            
+            # B. EXPMA 特征: 
+            # 1. 多头排列: 12周 > 50周
+            # 2. 或者本周刚金叉
+            (pl.col("expma12") >= pl.col("expma50") * 0.995) & 
+            
+            # C. KDJ 特征: 
+            # 1. 低位启动: 过去 10 周内有过 J < 40
+            # 2. 趋势向上: J > prev_J
+            # 3. 强势区: 本周 J > 40
+            pl.col("was_low_kdj") &
+            (pl.col("J") > pl.col("prev_J")) &
+            (pl.col("J") > 40) &
+            
+            # D. 突破特征:
+            (pl.col("close") > pl.col("open") * 1.02) &  # 周线实体阳线 > 2%
+            (pl.col("volume") > pl.col("v_ma5") * 1.3)   # 放量 > 1.3倍 (对比5周均量)
+        )
+
+        # --- 4. 构造结果 ---
+        for row in last_day.to_dicts():
+            symbol = row["symbol"]
+            
+            results.append(StrategyResult(
+                strategy_name=self.name,
+                stock_symbol=symbol,
+                stock_name=symbol_map.get(symbol, "Unknown"),
+                match_date=datetime.now(),
+                reason=f"周线共振启动 (周EXPMA多头 + 周KDJ低位金叉 + 周线放量)",
+                extra_data={
+                    "convergence": f"{round(row['convergence_rate']*100, 1)}%",
+                    "expma_gap": round(row['expma12'] - row['expma50'], 3),
+                    "kdj_j": round(row['J'], 1),
+                    "breakout_price": row['close']
+                }
+            ))
+            
+        end_exec_time = time.time()
+        logger.info(f"Polars Weekly EXPMA+KDJ screening completed in {end_exec_time - start_exec_time:.2f} seconds. Found {len(results)} matches.")
+        return results
+
 class HighPriceStrategy(BaseStrategy):
     def __init__(self, data_fetcher, threshold_price: float = 100.0):
         super().__init__("High Price Strategy", data_fetcher)
